@@ -1565,46 +1565,75 @@ def _remap_tolerance_to_graphics(doc: ezdxf.document.Drawing, font_dir: str = ""
 
 
 def _tolerance_text_height(doc: ezdxf.document.Drawing, entity: DXFGraphic) -> float:
-    """读取 TOLERANCE 的文字高度。
+    """读取 TOLERANCE 的文字高度（DIMTXT × DIMSCALE）。
 
     AutoCAD 用 ``TOLERANCE``（AcDbFcf）创建形位公差时，会把创建时刻的 DIMSTYLE 变量
-    覆盖（含 DIMTXT，组码 140）以 XDATA 形式挂在实体上（应用名 ``ACAD``、字符串
-    ``DSTYLE``）。这个值才是形位公差框的**真实文字高度**；实体 ``dimstyle`` 指向的
-    样式 DIMTXT 只是样式默认值，当图纸经过整体缩放（如 6:1 放大）时二者相差数倍。
-    故优先读 XDATA 覆盖，读不到再回退到样式 DIMTXT，最终默认 2.5。
+    覆盖（DIMTXT 组码 140、DIMSCALE 组码 40）以 XDATA 形式挂在实体上（应用名
+    ``ACAD``、字符串 ``DSTYLE``）。这些覆盖值才是形位公差框的真实大小参数；实体
+    ``dimstyle`` 指向的样式值只是样式默认值，当图纸经过整体缩放时二者相差数倍。
+
+    DIMSCALE 是 AutoCAD 应用于所有标注大小变量（DIMTXT/DIMASZ/DIMGAP…）的全局比例
+    因子：形位公差框的实际显示高度是 DIMTXT × DIMSCALE（如 dimtxt=2.5、dimscale=6
+    的图纸显示 15.0）。故按有效 DIMTXT × 有效 DIMSCALE 计算——两项独立取值：优先
+    XDATA 覆盖，读不到回退样式值，最终默认 DIMTXT=2.5、DIMSCALE=1.0；DIMSCALE<=0
+    视为 1（对应 AutoCAD "自动缩放" 在模型空间等效 1 的语义）。
     """
-    override = _read_tolerance_dimtxt_override(entity)
-    if override is not None:
-        return override
+    dimtxt_override, dimscale_override = _read_tolerance_dstyle_overrides(entity)
     dimstyle_name = entity.dxf.get("dimstyle", "")
     dimstyle = doc.dimstyles.get(dimstyle_name) if dimstyle_name else None
-    if dimstyle is not None:
-        value = dimstyle.dxf.get("dimtxt", 2.5)
-        if value and value > 0:
-            return float(value)
-    return 2.5
+
+    if dimtxt_override is not None:
+        dimtxt = dimtxt_override
+    else:
+        dimtxt = 2.5
+        if dimstyle is not None:
+            value = dimstyle.dxf.get("dimtxt", None)
+            if value and value > 0:
+                dimtxt = float(value)
+
+    if dimscale_override is not None:
+        dimscale = dimscale_override
+    else:
+        dimscale = 1.0
+        if dimstyle is not None:
+            value = dimstyle.dxf.get("dimscale", None)
+            if value and value > 0:
+                dimscale = float(value)
+
+    if dimscale <= 0:
+        dimscale = 1.0
+    return dimtxt * dimscale
 
 
-def _read_tolerance_dimtxt_override(entity: DXFGraphic) -> float | None:
-    """从 TOLERANCE 实体的 XDATA 读 DIMTXT（组码 140）覆盖值。
+def _read_tolerance_dstyle_overrides(entity: DXFGraphic) -> tuple[float | None, float | None]:
+    """从 TOLERANCE 实体的 XDATA 读 DSTYLE 覆盖（DIMTXT 组码 140、DIMSCALE 组码 40）。
 
-    XDATA 结构（AutoCAD ``AcDbFcf`` 的 DSTYLE 覆盖）：
-    ``(1000 "DSTYLE") (1002 "{") (1070 140) (1040 <高度>) ... (1002 "}")``。
+    XDATA 结构（AutoCAD ``AcDbFcf`` 的 DSTYLE 覆盖）：组码-值对成对出现，
+    ``(1000 "DSTYLE") (1002 "{") (1070 <组码>) (1040 <实数值>) ... (1002 "}")``。
+
+    Returns:
+        ``(dimtxt 覆盖, dimscale 覆盖)``；无对应覆盖的项为 ``None``。
     """
+    dimtxt: float | None = None
+    dimscale: float | None = None
     try:
         if not entity.has_xdata("ACAD"):
-            return None
+            return None, None
         tags = list(entity.get_xdata("ACAD"))
         for i, tag in enumerate(tags):
-            if tag.code == 1070 and tag.value == 140 and i + 1 < len(tags):
-                next_tag = tags[i + 1]
-                if next_tag.code == 1040:
-                    value = float(next_tag.value)
-                    if value > 0:
-                        return value
+            if tag.code != 1070 or i + 1 >= len(tags):
+                continue
+            next_tag = tags[i + 1]
+            if next_tag.code not in (1040, 1071):
+                continue
+            value = float(next_tag.value)
+            if tag.value == 140 and value > 0:
+                dimtxt = value
+            elif tag.value == 40 and value > 0:
+                dimscale = value
     except (AttributeError, TypeError, ValueError):
-        return None
-    return None
+        return dimtxt, dimscale
+    return dimtxt, dimscale
 
 
 def _build_tolerance_block(

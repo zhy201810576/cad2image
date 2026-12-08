@@ -961,6 +961,72 @@ def test_tolerance_text_height_falls_back_to_dimstyle() -> None:
     assert _tolerance_text_height(doc, entity) == 2.5
 
 
+def test_tolerance_text_height_applies_dimscale() -> None:
+    """TOLERANCE 文字高度应乘以 DIMSCALE（标注全局比例因子）。
+
+    回归：AutoCAD 显示形位公差框时按 DIMTXT × DIMSCALE 缩放（DIMSCALE 应用于所有
+    标注大小变量）。dimscale=6 的图纸（如 biaoji.dwg 的「副本 ISO-25」：dimtxt=2.5、
+    dimscale=6）实际显示文字高度 15.0，只读 DIMTXT 会把公差框渲染得小 6 倍。
+    """
+    import ezdxf
+
+    from cad2image.render import _tolerance_text_height
+
+    doc = ezdxf.new("R2018")
+    style = doc.dimstyles.get("Standard")
+    style.dxf.dimtxt = 2.5
+    style.dxf.dimscale = 6.0
+    msp = doc.modelspace()
+    entity = msp.new_entity(
+        "TOLERANCE",
+        dxfattribs={"insert": (0, 0), "content": "A", "dimstyle": "Standard"},
+    )
+
+    assert _tolerance_text_height(doc, entity) == 15.0
+
+
+def test_tolerance_text_height_reads_xdata_dimscale_override() -> None:
+    """XDATA DSTYLE 覆盖的 DIMSCALE（组码 40）应优先于样式值参与计算。"""
+    import ezdxf
+
+    from cad2image.render import _tolerance_text_height
+
+    doc = ezdxf.new("R2018")
+    style = doc.dimstyles.get("Standard")
+    style.dxf.dimtxt = 2.5
+    style.dxf.dimscale = 6.0
+    msp = doc.modelspace()
+    entity = msp.new_entity(
+        "TOLERANCE",
+        dxfattribs={"insert": (0, 0), "content": "A", "dimstyle": "Standard"},
+    )
+    entity.set_xdata(
+        "ACAD",
+        [(1000, "DSTYLE"), (1002, "{"), (1070, 40), (1040, 2.0), (1002, "}")],
+    )
+
+    assert _tolerance_text_height(doc, entity) == 5.0
+
+
+def test_tolerance_text_height_dimscale_zero_treated_as_one() -> None:
+    """DIMSCALE<=0（AutoCAD "自动缩放"）应视为 1，不把公差框缩没。"""
+    import ezdxf
+
+    from cad2image.render import _tolerance_text_height
+
+    doc = ezdxf.new("R2018")
+    style = doc.dimstyles.get("Standard")
+    style.dxf.dimtxt = 2.5
+    style.dxf.dimscale = 0.0
+    msp = doc.modelspace()
+    entity = msp.new_entity(
+        "TOLERANCE",
+        dxfattribs={"insert": (0, 0), "content": "A", "dimstyle": "Standard"},
+    )
+
+    assert _tolerance_text_height(doc, entity) == 2.5
+
+
 def test_remap_cjk_text_width_mtext_prefix() -> None:
     r"""含中文的 MTEXT 应加 ``\W0.734;`` 前缀压窄，纯西文不动。
 
