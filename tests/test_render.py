@@ -1608,39 +1608,180 @@ def test_remap_cjk_text_width_wrap_sets_width_for_unconstrained() -> None:
     assert r"\P" not in mtext.text
 
 
-def test_apply_auto_lineweight_scaling_derives_from_content_size() -> None:
-    """自动缩放按内容长边反推 lineweight_scaling，使 0.3mm 恒等 2px。"""
-    import ezdxf
+def test_auto_lineweight_scaling_resolution_mode() -> None:
+    """resolution 模式按实际 dpi 反推：0.3mm 线宽在 2048px 长边图恒等 2px。"""
+    from cad2image.render import _auto_lineweight_scaling
 
-    from cad2image.render import _apply_auto_lineweight_scaling
+    options = RenderOptions(resolution=2048)
+    scaling = _auto_lineweight_scaling(options, dpi=43)
+    assert scaling == pytest.approx(2.0 * 25.4 / (0.3 * 43))
+    # 换算回像素：0.3mm × scaling × dpi / 25.4 == 2.0px
+    assert 0.3 * scaling * 43 / 25.4 == pytest.approx(2.0)
+    # 4K 目标长边：0.3mm 恒等 4px（线宽占图面比例与 2K 一致）
+    scaling_4k = _auto_lineweight_scaling(RenderOptions(resolution=4096), dpi=86)
+    assert 0.3 * scaling_4k * 86 / 25.4 == pytest.approx(4.0)
+
+
+def test_auto_lineweight_scaling_dpi_mode_and_multiplier() -> None:
+    """dpi 模式下 0.3mm 恒等 2px；lineweight_scaling 作为自动缩放的整体倍率。"""
+    from cad2image.render import _auto_lineweight_scaling
+
+    scaling = _auto_lineweight_scaling(RenderOptions(dpi=300), dpi=300)
+    assert 0.3 * scaling * 300 / 25.4 == pytest.approx(2.0)
+
+    boosted = _auto_lineweight_scaling(RenderOptions(resolution=2048, lineweight_scaling=1.5), dpi=43)
+    # 倍率 1.5 → 0.3mm 恒等 3px（线宽相对比例不变）
+    assert 0.3 * boosted * 43 / 25.4 == pytest.approx(3.0)
+
+
+def _measure_horizontal_stroke_widths(png: Path) -> list[float]:
+    """量取 PNG 中线列上各条水平线的等效线宽（px，自上而下）。
+
+    黑线白底图：像素着墨量 = (255 - 灰度) / 255，沿垂直方向对一个线条带求和即等效
+    像素线宽（抗锯齿灰线按覆盖率折算；如 0.5px 灰线 → 0.5px）。
+    """
+    import numpy as np
+    from PIL import Image
+
+    gray = np.asarray(Image.open(png).convert("L"), dtype=float)
+    ink = (255.0 - gray[:, gray.shape[1] // 2]) / 255.0
+    rows = np.where(ink > 0.01)[0]
+    if rows.size == 0:
+        return []
+    groups = np.split(rows, np.where(np.diff(rows) > 1)[0] + 1)
+    return [float(ink[group].sum()) for group in groups]
+
+
+def _make_lineweight_dxf(path: Path, scale: float) -> None:
+    """生成 4 条不同线宽（0.50/0.30/0.25/0.13mm）的水平线 + 1 条竖线，整体按 scale 缩放。"""
+    import ezdxf
 
     doc = ezdxf.new("R2018")
     msp = doc.modelspace()
-    msp.add_line((0, 0), (100, 50))  # 内容长边 100mm
-    options = RenderOptions(auto_lineweight_scaling=True, resolution=2048)
-    scaled = _apply_auto_lineweight_scaling(options, msp)
-    # px_per_mm = 2048 / 100 = 20.48；scaling = 2 / (0.3 * 20.48)
-    assert scaled.lineweight_scaling == pytest.approx(2.0 / (0.3 * 2048 / 100))
+    for index, lineweight in enumerate([50, 30, 25, 13]):  # 自上而下
+        y = (60 - index * 12) * scale
+        msp.add_line((5 * scale, y), (95 * scale, y), dxfattribs={"lineweight": lineweight})
+    msp.add_line((5 * scale, 15 * scale), (5 * scale, 66 * scale), dxfattribs={"lineweight": 25})
+    doc.saveas(path)
 
 
-def test_pixels_per_mm_dpi_mode() -> None:
-    """dpi 模式下每毫米像素数 = dpi / 25.4（与图纸尺寸无关）。"""
+def test_auto_lineweight_pixels_consistent_across_drawing_sizes(tmp_path: Path) -> None:
+    """自动线宽缩放按实际渲染内容/实际 dpi 计算：小图（100mm）与大图（2000mm）线宽像素完全一致。
+
+    回归：旧实现用绘制前 ``bbox.extents`` 估算内容尺寸，与实际渲染内容偏差可达数十倍
+    （invisible 实体、被撑大的 MTEXT 宽度等），导致小图线宽被放大成巨粗线、不同图纸
+    线宽比例失真。这里同时校验像素宽与线宽 mm 成正比（真实比例保持）。
+    """
+    render_kwargs = {
+        "dpi": 100,
+        "resolution": 2048,
+        "background": "white",
+        "color_policy": "black",
+        "margin": 0.0,
+        "auto_lineweight_scaling": True,
+    }
+    widths: dict[float, list[float]] = {}
+    for scale in (1.0, 20.0):
+        dxf = tmp_path / f"lines_{scale:g}.dxf"
+        png = tmp_path / f"lines_{scale:g}.png"
+        _make_lineweight_dxf(dxf, scale)
+        render_dxf(dxf, png, RenderOptions(**render_kwargs))
+        widths[scale] = _measure_horizontal_stroke_widths(png)
+
+    small, large = widths[1.0], widths[20.0]
+    assert len(small) == len(large) == 4
+    # 2K 长边下各线宽恒等 2px × (mm / 0.3)（含抗锯齿积分误差 ±0.2px）
+    expected = [0.50 / 0.3 * 2.0, 0.30 / 0.3 * 2.0, 0.25 / 0.3 * 2.0, 0.13 / 0.3 * 2.0]
+    for got_small, got_large, want in zip(small, large, expected):
+        assert got_small == pytest.approx(want, abs=0.2)
+        assert got_large == pytest.approx(want, abs=0.2)
+        assert got_small == pytest.approx(got_large, abs=0.1)
+    # 粗细比保持：0.50mm ≈ 0.13mm 的 3.85 倍（不被最小线宽钳制压扁）
+    assert small[0] / small[3] == pytest.approx(0.50 / 0.13, rel=0.1)
+
+
+def test_auto_lineweight_ignores_invisible_outlier_entities(tmp_path: Path) -> None:
+    """不渲染的离群实体（关闭图层 / invisible）不参与线宽缩放。
+
+    回归 JC-试铣：8000mm 的不可见框线被 ``bbox.extents`` 计入，把内容长边高估 35 倍，
+    自动线宽缩放随之把 0.3mm 线放大到约 69px（整图线宽巨粗）。
+    """
     import ezdxf
 
-    from cad2image.render import _pixels_per_mm
+    def build(with_outlier: bool) -> Path:
+        doc = ezdxf.new("R2018")
+        msp = doc.modelspace()
+        msp.add_line((5, 20), (95, 20), dxfattribs={"lineweight": 30})
+        msp.add_line((5, 50), (95, 50), dxfattribs={"lineweight": 30})
+        msp.add_line((5, 10), (5, 58), dxfattribs={"lineweight": 30})
+        if with_outlier:
+            doc.layers.add("HIDDEN_LAYER").off()
+            msp.add_line(
+                (0, 0),
+                (6000, 8000),
+                dxfattribs={"layer": "HIDDEN_LAYER", "lineweight": 30},
+            )
+        path = tmp_path / f"outlier_{with_outlier}.dxf"
+        doc.saveas(path)
+        return path
 
-    doc = ezdxf.new("R2018")
-    assert _pixels_per_mm(RenderOptions(dpi=300), doc.modelspace()) == pytest.approx(300 / 25.4)
+    options = RenderOptions(
+        dpi=100,
+        resolution=2048,
+        background="white",
+        color_policy="black",
+        margin=0.0,
+        auto_lineweight_scaling=True,
+    )
+    baseline = tmp_path / "baseline.png"
+    with_outlier = tmp_path / "outlier.png"
+    render_dxf(build(False), baseline, options)
+    render_dxf(build(True), with_outlier, options)
+
+    baseline_widths = _measure_horizontal_stroke_widths(baseline)
+    outlier_widths = _measure_horizontal_stroke_widths(with_outlier)
+    assert len(baseline_widths) == len(outlier_widths) == 2
+    for got, want in zip(outlier_widths, baseline_widths):
+        assert got == pytest.approx(want, abs=0.1)
+        assert got == pytest.approx(2.0, abs=0.2)
 
 
-def test_pixels_per_mm_empty_layout_returns_none() -> None:
-    """空布局在 resolution 模式下无法估算像素密度，返回 None。"""
+def test_auto_lineweight_ignores_inflated_mtext_width(tmp_path: Path) -> None:
+    """MTEXT 的 width 字段撑大 ``bbox.extents`` 时不影响线宽缩放（回归公差块 width=字高×100）。"""
     import ezdxf
 
-    from cad2image.render import _pixels_per_mm
+    def build(with_wide_mtext: bool) -> Path:
+        doc = ezdxf.new("R2018")
+        msp = doc.modelspace()
+        msp.add_line((5, 20), (95, 20), dxfattribs={"lineweight": 30})
+        msp.add_line((5, 50), (95, 50), dxfattribs={"lineweight": 30})
+        msp.add_line((5, 10), (5, 58), dxfattribs={"lineweight": 30})
+        if with_wide_mtext:
+            # 短文字但 width 很宽（公差块关闭自动换行的做法）→ bbox.extents 横向撑到 250
+            msp.add_mtext("1", dxfattribs={"char_height": 2.5, "width": 250.0, "insert": (50, 32)})
+        path = tmp_path / f"mtext_{with_wide_mtext}.dxf"
+        doc.saveas(path)
+        return path
 
-    doc = ezdxf.new("R2018")
-    assert _pixels_per_mm(RenderOptions(resolution=2048), doc.modelspace()) is None
+    options = RenderOptions(
+        dpi=100,
+        resolution=2048,
+        background="white",
+        color_policy="black",
+        margin=0.0,
+        auto_lineweight_scaling=True,
+    )
+    plain = tmp_path / "plain.png"
+    wide = tmp_path / "wide.png"
+    render_dxf(build(False), plain, options)
+    render_dxf(build(True), wide, options)
+
+    plain_widths = _measure_horizontal_stroke_widths(plain)
+    wide_widths = _measure_horizontal_stroke_widths(wide)
+    assert len(wide_widths) >= 2
+    # 中线列可能穿过 MTEXT 字形，取上下两条水平线的测量值（MTEXT 插在中间）
+    assert wide_widths[0] == pytest.approx(plain_widths[0], abs=0.1)
+    assert wide_widths[-1] == pytest.approx(plain_widths[-1], abs=0.1)
 
 
 def _make_degenerate_spline_dxf(
@@ -1828,18 +1969,3 @@ def test_safe_layout_extents_skips_degenerate_spline(
     assert float(box.size.x) == pytest.approx(100)
     assert float(box.size.y) == pytest.approx(50)
     assert any("无法计算包围盒" in record.message for record in caplog.records)
-
-
-def test_apply_auto_lineweight_scaling_tolerates_degenerate_spline(tmp_path: Path) -> None:
-    """自动线宽缩放按内容尺寸推导时，布局含退化 SPLINE 不应崩溃（生产回归路径）。"""
-    import ezdxf
-
-    from cad2image.render import _apply_auto_lineweight_scaling
-
-    dxf = _make_degenerate_spline_dxf(tmp_path, degree=0, knots=[0.0, 0.0, 1.0])
-    doc = ezdxf.readfile(dxf)
-    options = RenderOptions(auto_lineweight_scaling=True, resolution=2048)
-    scaled = _apply_auto_lineweight_scaling(options, doc.modelspace())
-    # 与 test_apply_auto_lineweight_scaling_derives_from_content_size 一致：
-    # 内容长边取直线的 100mm，坏 spline 不参与也不中断。
-    assert scaled.lineweight_scaling == pytest.approx(2.0 / (0.3 * 2048 / 100))

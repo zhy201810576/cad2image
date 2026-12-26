@@ -87,9 +87,9 @@ cad2image 图.dwg -o 图.png --width 420 --height 297
 | `--background` | `default` / `white` / `black` / `off` | white |
 | `--color` | `color` / `monochrome` / `grayscale` / `black` / `white` | color |
 | `--lineweight` | `absolute` / `relative` | absolute |
-| `--lineweight-scaling` | 线宽整体缩放系数（仅绝对线宽生效） | 1.0 |
+| `--lineweight-scaling` | 线宽整体缩放系数（仅绝对线宽生效；自动缩放时为其倍率） | 1.0 |
 | `--min-lineweight` | 最小打印线宽（mm） | 无 |
-| `--auto-lineweight-scaling` | 按内容尺寸自动缩放绝对线宽（使 0.3mm 线恒等 2px，覆盖 `--lineweight-scaling`） | False |
+| `--auto-lineweight-scaling` | 按实际输出像素密度自动缩放绝对线宽（2048px 长边下 0.3mm 线恒等 2px，跨图纸尺寸一致） | False |
 | `--relative-max-stroke-width` | 相对线宽：最粗线宽占页面较小边比例 | 0.001（0.1%） |
 | `--relative-min-stroke-width` | 相对线宽：最细线宽占最粗线宽比例 | 0.05（5%） |
 | `--ctb` | CTB 打印样式表路径 | 无 |
@@ -110,13 +110,18 @@ cad2image 图.dwg -o 图.png --width 420 --height 297
 
 | 策略 | 参数 | 特点 |
 |---|---|---|
-| 绝对线宽（固定系数） | `--lineweight absolute --lineweight-scaling N` | 线宽 = 原始 mm × N，真实比例；但跨尺寸图纸会顾此失彼 |
-| 绝对线宽（自动缩放） | `--lineweight absolute --auto-lineweight-scaling` | 按内容尺寸反推系数，让 0.3mm 线恒等 2px，跨尺寸自适应且保留真实比例（**推荐**） |
+| 绝对线宽（固定系数） | `--lineweight absolute --lineweight-scaling N` | 线宽 = 原始 mm × N（随图纸单位缩放），真实比例；但跨尺寸图纸会顾此失彼 |
+| 绝对线宽（自动缩放） | `--lineweight absolute --auto-lineweight-scaling` | 按**实际渲染内容的像素密度**反推系数：2048px 长边输出上 0.3mm 线恒等 2px（其它分辨率等比缩放），与图纸内容尺寸无关、保留线宽真实比例（**推荐**） |
 | 相对线宽 | `--lineweight relative --relative-max-stroke-width R` | 线宽按页面较小边比例缩放，图大图小自适应；但 0.05–2.11mm 上下限会压缩粗细对比 |
 
+自动缩放的结果还会再乘 `--lineweight-scaling`（默认 1.0）。例如 `--lineweight-scaling 1.5`
+让 0.3mm 线恒等 3px（0.13/0.25/0.4/0.5mm → 约 1.3/2.5/4/5px），常规线宽的粗细差异在 2K
+图上更醒目。`--min-lineweight` 是打印线宽下限，**设得高于常用细线会压扁粗细对比**（如 0.13mm
+细线被钳到 0.2mm）：只想要极细线保底时用 0.1mm 左右（不设时后端默认下限 0.05mm）。
+
 ```bash
-# 绝对线宽自动缩放：0.3mm 线在任意尺寸图纸上均显示约 2px
-cad2image 图.dwg -o 图.png --resolution 2k --auto-lineweight-scaling
+# 绝对线宽自动缩放：0.3mm 线在任意尺寸图纸上均显示 2px（×1.5 倍率 → 3px）
+cad2image 图.dwg -o 图.png --resolution 2k --auto-lineweight-scaling --lineweight-scaling 1.5 --min-lineweight 0.1
 ```
 
 ## 从 Acme CAD Converter 迁移

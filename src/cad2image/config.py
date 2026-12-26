@@ -88,13 +88,14 @@ class RenderOptions:
         background: 背景策略，``default/white/black/off``。默认 ``white``。
         color_policy: 颜色策略，``color/monochrome/grayscale/black/white``。默认 ``color``。
         lineweight_policy: 线宽策略，``absolute/relative``。默认 ``absolute``。
-        lineweight_scaling: 线宽整体缩放系数，乘到每条线的线宽上（仅绝对线宽策略生效）。默认 1.0。
+        lineweight_scaling: 线宽整体缩放系数，乘到每条线的线宽上（仅绝对线宽策略生效）。
+            ``auto_lineweight_scaling`` 开启时作为自动缩放结果的整体倍率（默认 1.0）。
         min_lineweight: 最小打印线宽（mm），``None`` 表示不设下限。内部会换算为 ezdxf 要求的 1/300 英寸单位。
         relative_max_stroke_width: 相对线宽策略下，最粗线宽（2.11mm）占页面较小边的比例。默认 0.001（0.1%）。
         relative_min_stroke_width: 相对线宽策略下，最细线宽（0.05mm）占最粗线宽的比例。默认 0.05（5%）。
-        auto_lineweight_scaling: 是否按内容尺寸自动推导 ``lineweight_scaling``，使锚定线宽
-            （0.3mm）在输出图上恒等于 2px（仅绝对线宽策略生效，开启后覆盖 ``lineweight_scaling``）。
-            默认 ``False``。
+        auto_lineweight_scaling: 是否按实际输出像素密度自动推导线宽缩放：令锚定线宽（0.3mm）在
+            2048px 长边输出（``--resolution 2048``）上恒等于 2px，并与图纸内容尺寸无关
+            （仅绝对线宽策略生效；结果再乘 ``lineweight_scaling`` 可整体微调粗细）。默认 ``False``。
         ctb: CTB 打印样式表路径，``""`` 表示不使用。
         font_dir: 附加的 SHX/TTF 字体目录，``""`` 表示仅用系统字体。
         layout_name: 要渲染的布局名，``None`` 表示模型空间。默认 ``None``。

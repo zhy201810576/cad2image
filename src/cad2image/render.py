@@ -336,8 +336,6 @@ def render_to_png(dxf_path: str | Path, output_path: str | Path, options: Render
     _remap_tolerance_to_graphics(doc, options.font_dir)
     _scale_text_heights(doc, options.text_scale)
     dxf_layout = _select_layout(doc, options.layout_name)
-    if options.auto_lineweight_scaling:
-        options = _apply_auto_lineweight_scaling(options, dxf_layout)
     drawing_config = build_drawing_configuration(options)
     embedded_images = _extract_ole_images(dxf_layout)
 
@@ -345,9 +343,14 @@ def render_to_png(dxf_path: str | Path, output_path: str | Path, options: Render
     backend = _SafePyMuPdfBackend()
     _SafeFrontend(context, backend, config=drawing_config).draw_layout(dxf_layout, finalize=True)
     # 用实际渲染内容（已排除 invisible/隐藏实体）确定页面，避免离群实体撑大页面、图形缩小。
-    page = _determine_page(dxf_layout, options, backend.player().bbox())
+    content_bbox = backend.player().bbox()
+    page = _determine_page(dxf_layout, options, content_bbox)
     settings = _build_render_settings(options)
-    dpi = _resolve_dpi(options, backend.player().bbox(), embedded_images)
+    dpi = _resolve_dpi(options, content_bbox, embedded_images)
+    if options.auto_lineweight_scaling:
+        # 必须在 draw_layout 之后、重放之前按「实际输出像素密度」算线宽缩放：录制阶段只记
+        # 实体属性（线宽 mm），重放时后端才把 mm 换算为 PDF 线宽，此时改 config 生效。
+        backend.configure(replace(drawing_config, lineweight_scaling=_auto_lineweight_scaling(options, dpi)))
     with _defer_content_wrap():
         if embedded_images:
             image_bytes = _render_pixmap_with_images(
@@ -397,16 +400,20 @@ def render_to_svg(dxf_path: str | Path, output_path: str | Path, options: Render
     _remap_tolerance_to_graphics(doc, options.font_dir)
     _scale_text_heights(doc, options.text_scale)
     dxf_layout = _select_layout(doc, options.layout_name)
-    if options.auto_lineweight_scaling:
-        options = _apply_auto_lineweight_scaling(options, dxf_layout)
     drawing_config = build_drawing_configuration(options)
 
     context = RenderContext(doc, ctb=_validate_ctb(options.ctb))
     backend = SVGBackend()
     _SafeFrontend(context, backend, config=drawing_config).draw_layout(dxf_layout, finalize=True)
     # 用实际渲染内容（已排除 invisible/隐藏实体）确定页面，避免离群实体撑大页面、图形缩小。
-    page = _determine_page(dxf_layout, options, backend.player().bbox())
+    content_bbox = backend.player().bbox()
+    page = _determine_page(dxf_layout, options, content_bbox)
     settings = _build_render_settings(options)
+    if options.auto_lineweight_scaling:
+        # SVG 的 stroke-width 同样按「页面 mm → 像素密度」换算；用与 PNG 相同的实际 dpi，
+        # 使 SVG 与 PNG 的线宽占图面比例一致（SVGBackend 也是 Recorder，重放前改 config 生效）。
+        dpi = _resolve_dpi(options, content_bbox, [])
+        backend.configure(replace(drawing_config, lineweight_scaling=_auto_lineweight_scaling(options, dpi)))
     svg_string = _normalize_svg_encoding(backend.get_string(page, settings=settings))
 
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1811,9 +1818,12 @@ def _build_render_settings(options: RenderOptions) -> layout_module.Settings:
     )
 
 
-# 绝对线宽自动缩放的锚定值：令 0.3mm 线宽在输出图上恒等于 2px。
+# 绝对线宽自动缩放的锚定值：在长边 2048px（_AUTO_LW_REFERENCE_RESOLUTION）的目标分辨率下，
+# 0.3mm 线宽恒等于 2px；其它分辨率按比例线性换算（4K 长边时 0.3mm → 4px），使同一张图
+# 在不同分辨率下线宽占图面的比例保持一致。
 _AUTO_LW_REFERENCE_MM = 0.3
 _AUTO_LW_REFERENCE_PX = 2.0
+_AUTO_LW_REFERENCE_RESOLUTION = 2048
 
 
 def _safe_layout_extents(dxf_layout: Layout, *, fast: bool = True) -> BoundingBox2d:
@@ -1848,40 +1858,43 @@ def _safe_layout_extents(dxf_layout: Layout, *, fast: bool = True) -> BoundingBo
     return box
 
 
-def _pixels_per_mm(options: RenderOptions, dxf_layout: Layout) -> float | None:
-    """估算输出图每毫米对应的像素数，无法估算时返回 ``None``。
+def _auto_lineweight_scaling(options: RenderOptions, dpi: int) -> float:
+    """按实际输出像素密度推导 ``lineweight_scaling``（绝对线宽策略），让锚定线宽恒等固定像素。
 
-    ``--resolution`` 模式下 ``px_per_mm = resolution / 内容长边(mm)``；``--dpi`` 模式下
-    ``px_per_mm = dpi / 25.4``。内容长边用 ``bbox.extents`` 近似（与渲染用的
-    ``player.bbox()`` 只差 invisible 实体的贡献，对线宽缩放可忽略）。
+    绝对线宽下屏幕线宽（px）为 ``线宽mm × scaling × dpi / 25.4``。按锚定线宽
+    （``_AUTO_LW_REFERENCE_MM``=0.3mm）反解：
+
+    - ``--resolution`` 模式（目标长边像素，跨图尺寸归一化）：令 0.3mm 在
+      ``_AUTO_LW_REFERENCE_RESOLUTION``（2048px）长边输出上恒等于
+      ``_AUTO_LW_REFERENCE_PX``（2px），其它分辨率按比例缩放。此时
+      ``scaling = ref_px × (resolution/2048) × 25.4 / (ref_mm × dpi)``，
+      最终像素宽 ``px = 线宽mm / 0.3 × 2px × (resolution/2048)``——与图纸内容
+      尺寸、页面余量都无关，小零件与大尺寸零件得到完全一致的线宽像素。
+    - ``--dpi`` 模式：令 0.3mm 恒等于 2px，``scaling = ref_px × 25.4 / (ref_mm × dpi)``。
+
+    两种模式下 ``options.lineweight_scaling`` 都作为自动结果的整体倍率（默认 1.0）：
+    调大它可在保持线宽真实比例与跨图一致性的前提下整体加粗（如 1.5 → 0.3mm 恒等 3px，
+    让 0.13/0.25/0.4/0.5mm 等常规线宽在 2K 图上粗细区分更明显）。
+
+    必须在渲染出实际内容、算出最终 ``dpi`` 之后计算：``dpi`` 也是由实际渲染内容
+    包围盒（``player.bbox()``）反推的（``--resolution`` 模式下 ``dpi = resolution ×
+    25.4 / 内容长边``），因此公式里的内容尺寸项与 dpi 精确抵消。此前用绘制前
+    ``bbox.extents`` 估算内容尺寸，会因 invisible/关闭图层实体与 MTEXT 宽度估算把
+    内容长边高估数倍～数十倍，导致那些图纸的线宽被等比放大几倍到几十倍。
+
+    Args:
+        options: 渲染参数（读取 ``resolution`` 与倍率 ``lineweight_scaling``）。
+        dpi: 最终光栅化 DPI（``_resolve_dpi`` 的返回值，已含像素上限钳制）。
+
+    Returns:
+        传给 ``Configuration.lineweight_scaling`` 的缩放系数。
     """
+    if dpi <= 0:
+        return options.lineweight_scaling
+    reference_px = _AUTO_LW_REFERENCE_PX
     if options.resolution is not None:
-        if options.width_mm is not None and options.height_mm is not None:
-            max_dim_mm = max(options.width_mm, options.height_mm)
-        else:
-            extents = _safe_layout_extents(dxf_layout)
-            if not extents.has_data:
-                return None
-            max_dim_mm = max(float(extents.size.x), float(extents.size.y))
-        if max_dim_mm <= 0:
-            return None
-        return options.resolution / max_dim_mm
-    return options.dpi / 25.4
-
-
-def _apply_auto_lineweight_scaling(options: RenderOptions, dxf_layout: Layout) -> RenderOptions:
-    """按内容尺寸自动推导 ``lineweight_scaling``（绝对线宽策略），让锚定线宽在屏幕上恒等固定像素。
-
-    绝对线宽下屏幕线宽 ``px = 线宽mm × scaling × px_per_mm``。令锚定线宽
-    （``_AUTO_LW_REFERENCE_MM``=0.3mm）恒等于 ``_AUTO_LW_REFERENCE_PX``（2px），
-    反解 ``scaling = target_px / (ref_mm × px_per_mm)``。这样大图（低 px_per_mm）自动放大、
-    小图（高 px_per_mm）自动缩小，保持绝对线宽的真实相对比例，同时跨尺寸自适应。
-    """
-    px_per_mm = _pixels_per_mm(options, dxf_layout)
-    if px_per_mm is None or px_per_mm <= 0:
-        return options
-    scaling = _AUTO_LW_REFERENCE_PX / (_AUTO_LW_REFERENCE_MM * px_per_mm)
-    return replace(options, lineweight_scaling=scaling)
+        reference_px *= options.resolution / _AUTO_LW_REFERENCE_RESOLUTION
+    return options.lineweight_scaling * reference_px * 25.4 / (_AUTO_LW_REFERENCE_MM * dpi)
 
 
 def _normalize_svg_encoding(svg_string: str) -> str:
